@@ -19,6 +19,7 @@ dependencies = [
 research = [
     "matplotlib",
     "xgboost",
+    "torch",
 ]
 dev = [
     "pytest",
@@ -33,3 +34,11 @@ python-downloads = "never"
 environments = [
     "sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
