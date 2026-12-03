@@ -1,0 +1,35 @@
+[project]
+name = "python-dev-environment"
+version = "0.1.0"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "numpy>=2,<3",
+    "pandas>=2.3,<2.4",
+    "scipy",
+    "openpyxl",
+    "joblib",
+    "scikit-learn",
+    "shap",
+    "optuna",
+    "pymoo",
+    "pyswarms",
+]
+
+[dependency-groups]
+research = [
+    "matplotlib",
+    "xgboost",
+]
+dev = [
+    "pytest",
+    "ruff",
+    "psutil",
+    "threadpoolctl",
+]
+
+[tool.uv]
+package = false
+python-downloads = "never"
+environments = [
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
