@@ -1,0 +1,48 @@
+# Default deny
+*
+
+# Project configuration
+!/.gitignore
+!/pyproject.toml
+!/uv.lock
+
+# Entry points
+!/run01.py
+!/run02.py
+!/run03.py
+!/merge_all.py
+
+# Application source
+!/source/
+!/source/**/
+!/source/**/*.py
+
+# Development tools
+!/tools/
+!/tools/**/
+!/tools/**/*.py
+
+# Tests
+!/test/
+!/test/**/
+!/test/**/*.py
+!/tests/
+!/tests/**/
+!/tests/**/*.py
+
+# Protected directories
+**/.*/
+**/__pycache__/
+**/db_local/
+**/data/
+**/models/
+**/IN/
+**/OUT/
+**/logs/
+**/reports/
+**/backups/
+**/tmp/
+**/build/
+**/dist/
+**/secrets/
+**/credentials/
