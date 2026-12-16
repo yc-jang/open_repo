@@ -1,3 +1,4 @@
+"""Local-only N87 STEP14 E2E trial. Run from project root; no business-code edits."""
 from __future__ import annotations
 
 import argparse
@@ -16,8 +17,10 @@ from unittest.mock import patch
 import zipfile
 
 PROJECT = None
-VERSION = "0.2"
+VERSION = "0.3"
 RUNS = ('run03', 'run01', 'run02')
+STEPS = (('run03','shadow'), ('run03','miss'), ('run03','hit'),
+         ('run01','shadow'), ('run01','hit'), ('run02','shadow'), ('run02','hit'))
 
 
 def require(ok, code):
@@ -277,26 +280,134 @@ def child(trial, name, mode):
         write_json(trial / f'{name}.{mode}.json', report)
     except BaseException as exc:
         # Detailed traceback goes only to protected local log, not shared report.
-        write_json(trial / f'{name}.{mode}.error.json', {'type': type(exc).__name__, 'observed': state.get('observed')})
+        write_json(trial / f'{name}.{mode}.error.json', {'type': type(exc).__name__, 'observed': state.get('observed'),
+            'code': str(exc) if isinstance(exc, RuntimeError) and re.fullmatch(r'[A-Z_][A-Z0-9_]{0,100}', str(exc)) else None})
         raise
     finally:
         sys.argv = previous_argv
         sys.path[:] = previous_path
 
 
+def checked_trial(trial):
+    trial = safe_path(trial)
+    require(trial.name.startswith('step14-e2e-') and trial.is_dir()
+            and trial.stat().st_uid == os.getuid()
+            and trial.stat().st_mode & 0o077 == 0, 'UNSAFE_TRIAL')
+    return trial
+
+
+def private_json(path):
+    path = safe_path(path)
+    require(path.is_file() and path.stat().st_uid == os.getuid()
+            and path.stat().st_mode & 0o077 == 0, 'UNSAFE_SETUP_FILE')
+    return read_json(path)
+
+
+def validate_outputs(outputs, root):
+    require(isinstance(outputs, dict) and set(outputs) == {'OUT', 'NOTICE'}, 'INVALID_OUTPUT_CONFIG')
+    result = {}
+    for label, raw in outputs.items():
+        require(isinstance(raw, str) and Path(raw).is_absolute(), 'ABSOLUTE_OUTPUT_PATH_REQUIRED')
+        p = safe_path(raw)
+        require(p != Path('/') and p != PROJECT and not p.is_relative_to(root)
+                and not root.is_relative_to(p), 'UNSAFE_OUTPUT_SCOPE')
+        require(p.exists() or p.parent.is_dir(), 'OUTPUT_PARENT_MISSING')
+        result[label] = str(p)
+    require(not Path(result['OUT']).is_relative_to(Path(result['NOTICE'])), 'NOTICE_SCOPE_MUST_BE_DISTINCT')
+    return result
+
+
+def resume_setup(root):
+    # Reuse configuration only; never reuse a failed trial's DB, pickle or policy.
+    choices = []
+    for p in root.glob('step14-e2e-*'):
+        if p.is_symlink() or not p.is_dir():
+            continue
+        if not (p / 'summary.json').is_file() or not (p / 'setup.json').is_file():
+            continue
+        try:
+            checked_trial(p)
+            summary = private_json(p / 'summary.json')
+        except (RuntimeError, OSError, ValueError):
+            continue
+        if summary.get('status') == 'FAIL':
+            choices.append(p)
+    require(bool(choices), 'NO_FAILED_TRIAL_CONFIG')
+    previous = max(choices, key=lambda p: (p.stat().st_mtime_ns, p.name))
+    cfg = private_json(previous / 'setup.json')
+    require(isinstance(cfg, dict) and set(cfg) == {'args','outputs','scripts'}, 'INVALID_SAVED_SETUP')
+    args = cfg['args']
+    require(isinstance(args, dict) and set(args) == set(RUNS) and
+            all(isinstance(v, list) and all(isinstance(x, str) for x in v) for v in args.values()), 'INVALID_SAVED_ARGS')
+    require(isinstance(cfg['scripts'], dict) and set(cfg['scripts']) == set(RUNS) and
+            all(isinstance(x, str) for x in cfg['scripts'].values()), 'INVALID_SAVED_SCRIPTS')
+    scripts = select_scripts(PROJECT, cfg['scripts'], interactive=False)
+    outputs = validate_outputs(cfg['outputs'], root)
+    print('Reusing failed trial configuration:', previous, flush=True)
+    print('Saved output locations:', outputs, flush=True)
+    print('Saved launch arguments reused (not printed); review setup.json locally if needed.', flush=True)
+    return scripts, args, outputs
+
+
+def child_command(trial, step, probe=False):
+    return [sys.executable, str(Path(__file__).resolve()),
+            '--probe-child' if probe else '--child', str(trial), str(step)]
+
+
+def child_entry():
+    require(len(sys.argv) == 4, 'INVALID_CHILD_ARG_COUNT')
+    trial = checked_trial(sys.argv[2])
+    token = sys.argv[3]
+    require(token in tuple(str(i) for i in range(len(STEPS))), 'INVALID_CHILD_STEP')
+    name, mode = STEPS[int(token)]
+    if sys.argv[1] == '--probe-child':
+        cfg = private_json(trial / 'setup.json')
+        checked_script(PROJECT, cfg['scripts'][name])
+        print(f'CHILD_READY:{token}:{name}:{mode}', flush=True)
+    else:
+        child(trial, name, mode)
+    return 0
+
+
+def child_error_code(trial, name, mode):
+    # Surface only structured internal codes / exception class, never arbitrary logs.
+    p = trial / f'{name}.{mode}.error.json'
+    if p.is_file():
+        data = private_json(p)
+        code = data.get('code') or data.get('type')
+        if isinstance(code, str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,100}', code):
+            return code
+    with (trial / f'{name}.{mode}.log').open('rb') as f:
+        f.seek(max(0, f.seek(0, os.SEEK_END) - 4096))
+        tail = f.read().decode('utf-8', errors='replace')
+    match = re.search(r'^PREFLIGHT/CHILD FAIL: RuntimeError: ([A-Z_][A-Z0-9_]{0,100})$', tail, re.M)
+    return match.group(1) if match else 'SEE_LOCAL_LOG'
+
+
+def probe_children(trial):
+    for step, (name, mode) in enumerate(STEPS):
+        p = subprocess.run(child_command(trial, step, probe=True), cwd=PROJECT,
+                           capture_output=True, text=True, check=False)
+        expected = f'CHILD_READY:{step}:{name}:{mode}'
+        require(p.returncode == 0 and p.stdout.strip() == expected,
+                f'CHILD_PREFLIGHT_FAILED_{step}')
+    print('CHILD PREFLIGHT: PASS (7/7; no business execution)', flush=True)
+
+
 def execute(trial, outputs):
     ref = {}
     results = []
-    sequence = [('run03','shadow'),('run03','miss'),('run03','hit'),
-                ('run01','shadow'),('run01','hit'),('run02','shadow'),('run02','hit')]
-    for name, mode in sequence:
+    for step, (name, mode) in enumerate(STEPS):
         print(f'{name} {mode}: running', flush=True)
         before = output_snapshots(outputs)
         with (trial / f'{name}.{mode}.log').open('xb') as log:
-            completed = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--child', str(trial), name, mode],
+            completed = subprocess.run(child_command(trial, step),
                                        cwd=PROJECT, stdout=log, stderr=subprocess.STDOUT, check=False)
         report_path = trial / f'{name}.{mode}.json'
-        require(completed.returncode == 0 and report_path.is_file(), f'{name}_{mode}_CHILD_FAILED')
+        if completed.returncode != 0 or not report_path.is_file():
+            code = child_error_code(trial, name, mode)
+            print(f'CHILD ERROR: {name}/{mode} | exit={completed.returncode} | {code}', flush=True)
+            raise RuntimeError(f'{name}_{mode}_CHILD_FAILED_{code}')
         after = output_snapshots(outputs)
         changes = {k: delta(before[k], after[k]) for k in outputs}
         write_json(trial / f'{name}.{mode}.outputs.json', changes)
@@ -327,22 +438,19 @@ def main():
     global PROJECT
     os.umask(0o077)
     PROJECT = find_project()
-    if len(sys.argv) == 5 and sys.argv[1] == '--child':
-        trial = safe_path(sys.argv[2])
-        name, mode = sys.argv[3:]
-        require(name in RUNS and mode in ('shadow','miss','hit'), 'INVALID_CHILD')
-        require(trial.name.startswith('step14-e2e-') and trial.is_dir() and trial.stat().st_uid == os.getuid()
-                and trial.stat().st_mode & 0o077 == 0, 'UNSAFE_TRIAL')
-        child(trial, name, mode)
-        return 0
+    if len(sys.argv) > 1 and sys.argv[1] in ('--child', '--probe-child'):
+        return child_entry()
     parser = argparse.ArgumentParser(description="STEP14 E2E v" + VERSION)
     parser.add_argument("--check", action="store_true", help="Preflight only; no business execution or DB writes")
+    parser.add_argument("--resume", action="store_true", help="Reuse latest failed trial setup; start a fresh isolated trial")
     for name in RUNS:
         parser.add_argument("--" + name, help="Exact entrypoint path relative to project or absolute")
     opts = parser.parse_args()
     print(f"STEP14 E2E v{VERSION} | project: {PROJECT}", flush=True)
-    scripts = select_scripts(PROJECT, {n: getattr(opts, n) for n in RUNS if getattr(opts, n)},
-                             interactive=not opts.check)
+    require(not opts.resume or not (opts.check or any(getattr(opts, n) for n in RUNS)), "RESUME_OPTION_CONFLICT")
+    if not opts.resume:
+        scripts = select_scripts(PROJECT, {n: getattr(opts, n) for n in RUNS if getattr(opts, n)},
+                                 interactive=not opts.check)
     os.chdir(PROJECT)
     sys.path.insert(0, str(PROJECT))
     from source.module import merge_adapter as legacy, merge_adapter_v3 as v3
@@ -354,28 +462,32 @@ def main():
     if opts.check:
         return 0
     print('N87 only. Existing approved TEST input/output and same model/settings. No production outputs.')
-    common = shlex.split(input('Common run arguments (blank if none; exclude python/script): '))
-    args = dict.fromkeys(RUNS, common)
-    if input('Different arguments for any run? [y/N]: ').strip().lower() == 'y':
-        for name in RUNS:
-            raw = input(f'{name} args (blank = common): ')
-            if raw.strip():
-                args[name] = shlex.split(raw)
-    outputs = {}
-    for label in ('OUT','NOTICE'):
-        raw = input(f'Approved TEST {label} path (absolute file or directory): ').strip()
-        require(bool(raw) and Path(raw).is_absolute(), 'ABSOLUTE_OUTPUT_PATH_REQUIRED')
-        p = safe_path(raw)
-        require(p != Path('/') and p != PROJECT and not p.is_relative_to(root) and not root.is_relative_to(p), 'UNSAFE_OUTPUT_SCOPE')
-        require(p.exists() or p.parent.is_dir(), 'OUTPUT_PARENT_MISSING')
-        outputs[label] = str(p)
-    require(not Path(outputs['OUT']).is_relative_to(Path(outputs['NOTICE'])), 'NOTICE_SCOPE_MUST_BE_DISTINCT')
+    if opts.resume:
+        scripts, args, outputs = resume_setup(root)
+    else:
+        common = shlex.split(input('Common run arguments (blank if none; exclude python/script): '))
+        args = dict.fromkeys(RUNS, common)
+        if input('Different arguments for any run? [y/N]: ').strip().lower() == 'y':
+            for name in RUNS:
+                raw = input(f'{name} args (blank = common): ')
+                if raw.strip():
+                    args[name] = shlex.split(raw)
+        outputs = {}
+        for label in ('OUT','NOTICE'):
+            raw = input(f'Approved TEST {label} path (absolute file or directory): ').strip()
+            require(bool(raw) and Path(raw).is_absolute(), 'ABSOLUTE_OUTPUT_PATH_REQUIRED')
+            p = safe_path(raw)
+            require(p != Path('/') and p != PROJECT and not p.is_relative_to(root) and not root.is_relative_to(p), 'UNSAFE_OUTPUT_SCOPE')
+            require(p.exists() or p.parent.is_dir(), 'OUTPUT_PARENT_MISSING')
+            outputs[label] = str(p)
+        require(not Path(outputs['OUT']).is_relative_to(Path(outputs['NOTICE'])), 'NOTICE_SCOPE_MUST_BE_DISTINCT')
     print('The business code is NOT sandboxed. Test outputs may be overwritten; no live inputs/outputs/models may be modified.')
     require(input('Confirm authorized isolated test paths, normal launch environment, and sequential use [YES]: ') == 'YES', 'NOT_AUTHORIZED')
     trial = Path(tempfile.mkdtemp(prefix='step14-e2e-', dir=root))
     print('Local evidence:', trial, flush=True)
     write_json(trial / 'setup.json', {'args': args, 'outputs': outputs, 'scripts': {n: str(p.relative_to(PROJECT)) for n, p in scripts.items()}})
     try:
+        probe_children(trial)
         return execute(trial, outputs)
     except BaseException as exc:
         import traceback
@@ -394,3 +506,4 @@ if __name__ == '__main__':
         sys.exit(main())
     except (RuntimeError, OSError, SyntaxError, ImportError, EOFError, ValueError) as exc:
         print(f'PREFLIGHT/CHILD FAIL: {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
+        sys.exit(1)
