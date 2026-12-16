@@ -83,3 +83,90 @@ print("======================")
 print("FINAL RESULT  : PASS")
 print("======================")
 """)
+
+
+exec("""
+from pathlib import Path
+from pprint import pprint
+from time import perf_counter
+
+from merge_all import (
+    ExcelDatabase,
+    Common,
+    PreProcessorLOT
+)
+
+from source.module.merge_adapter import (
+    build_shadow_request
+)
+
+manager, ctx = build_shadow_request(
+    folder_dict,
+    semi_prod_code,
+    version,
+    is_anhydrous
+)
+
+key = manager.lot_column
+reference = merge_result.frame
+
+# 1. HEAT LOT_TRACKING 경로 확보
+value = folder_dict["01"]
+
+paths = (
+    list(value)
+    if isinstance(value, (list, tuple))
+    else [value]
+)
+
+assert len(paths) == 1, "AMBIGUOUS_HEAT_PATH"
+
+start = perf_counter()
+
+# 2. 기존 업무 로더 재사용
+heat_lot = ExcelDatabase().get_process_data(
+    Common._lot_params(Path(paths[0]))
+    | {"header_line": [0, 1, 2, 3]}
+)
+
+raw = heat_lot.data_df
+
+# 3. 최초 등장 순서 기준 LOT 후보
+raw_lots = tuple(
+    raw[key].dropna().drop_duplicates()
+)
+
+# 4. 기존 LOT 전처리 재사용
+processed = PreProcessorLOT().process(
+    heat_lot,
+    procs="heat"
+)
+
+lots = processed[key].explode()
+
+processed_lots = tuple(
+    lots.dropna().drop_duplicates()
+)
+
+elapsed = perf_counter() - start
+
+# 5. 기존 MergeAll 최종 결과
+expected = tuple(reference[key])
+
+def compare(candidate):
+    return {
+        "count": len(candidate),
+        "same_set": set(candidate) == set(expected),
+        "same_order": candidate == expected,
+        "missing": len(set(expected) - set(candidate)),
+        "extra": len(set(candidate) - set(expected))
+    }
+
+pprint({
+    "reference_count": len(expected),
+    "raw_candidate": compare(raw_lots),
+    "processed_candidate": compare(processed_lots),
+    "extract_seconds": round(elapsed, 6)
+}, sort_dicts=False)
+
+""", {**globals(), **locals()})
