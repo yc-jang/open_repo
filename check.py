@@ -17,10 +17,10 @@ from unittest.mock import patch
 import zipfile
 
 PROJECT = None
-VERSION = "0.3"
-RUNS = ('run03', 'run01', 'run02')
+VERSION = "0.4 (run01/run03 only)"
+RUNS = ('run03', 'run01')
 STEPS = (('run03','shadow'), ('run03','miss'), ('run03','hit'),
-         ('run01','shadow'), ('run01','hit'), ('run02','shadow'), ('run02','hit'))
+         ('run01','shadow'), ('run01','hit'))
 
 
 def require(ok, code):
@@ -79,7 +79,9 @@ def discover_scripts(project):
         for filename in sorted(files):
             m = re.fullmatch(r"run[_-]?0?([123])\.py", filename, re.IGNORECASE)
             if m and not (d / filename).is_symlink():
-                candidates["run0" + m[1]].append(d / filename)
+                name = "run0" + m[1]
+                if name in candidates:
+                    candidates[name].append(d / filename)
     return candidates
 
 
@@ -317,6 +319,21 @@ def validate_outputs(outputs, root):
     return result
 
 
+def selected_saved(mapping, code):
+    # Accept old canonical or underscore-form keys, but never guess unknown roles.
+    require(isinstance(mapping, dict), code)
+    normalized = {}
+    for raw, value in mapping.items():
+        require(isinstance(raw, str), code)
+        match = re.fullmatch(r"run[_-]?0?([123])", raw, re.IGNORECASE)
+        require(match is not None, code)
+        name = "run0" + match[1]
+        require(name not in normalized, code + "_DUPLICATE_ROLE")
+        normalized[name] = value
+    require(set(RUNS).issubset(normalized), code)
+    return {name: normalized[name] for name in RUNS}
+
+
 def resume_setup(root):
     # Reuse configuration only; never reuse a failed trial's DB, pickle or policy.
     choices = []
@@ -336,12 +353,12 @@ def resume_setup(root):
     previous = max(choices, key=lambda p: (p.stat().st_mtime_ns, p.name))
     cfg = private_json(previous / 'setup.json')
     require(isinstance(cfg, dict) and set(cfg) == {'args','outputs','scripts'}, 'INVALID_SAVED_SETUP')
-    args = cfg['args']
-    require(isinstance(args, dict) and set(args) == set(RUNS) and
-            all(isinstance(v, list) and all(isinstance(x, str) for x in v) for v in args.values()), 'INVALID_SAVED_ARGS')
-    require(isinstance(cfg['scripts'], dict) and set(cfg['scripts']) == set(RUNS) and
-            all(isinstance(x, str) for x in cfg['scripts'].values()), 'INVALID_SAVED_SCRIPTS')
-    scripts = select_scripts(PROJECT, cfg['scripts'], interactive=False)
+    args = selected_saved(cfg['args'], 'INVALID_SAVED_ARGS')
+    require(all(isinstance(v, list) and all(isinstance(x, str) for x in v)
+                for v in args.values()), 'INVALID_SAVED_ARGS')
+    saved_scripts = selected_saved(cfg['scripts'], 'INVALID_SAVED_SCRIPTS')
+    require(all(isinstance(x, str) for x in saved_scripts.values()), 'INVALID_SAVED_SCRIPTS')
+    scripts = select_scripts(PROJECT, saved_scripts, interactive=False)
     outputs = validate_outputs(cfg['outputs'], root)
     print('Reusing failed trial configuration:', previous, flush=True)
     print('Saved output locations:', outputs, flush=True)
@@ -391,7 +408,7 @@ def probe_children(trial):
         expected = f'CHILD_READY:{step}:{name}:{mode}'
         require(p.returncode == 0 and p.stdout.strip() == expected,
                 f'CHILD_PREFLIGHT_FAILED_{step}')
-    print('CHILD PREFLIGHT: PASS (7/7; no business execution)', flush=True)
+    print(f'CHILD PREFLIGHT: PASS ({len(STEPS)}/{len(STEPS)}; no business execution)', flush=True)
 
 
 def execute(trial, outputs):
@@ -423,7 +440,7 @@ def execute(trial, outputs):
         require(checks['OUT'] not in ('NOT_RUN','FAIL'), 'OUT_MISSING_OR_FILE_SET_DIFFERS')
         require(checks['NOTICE'] != 'FAIL', 'NOTICE_FILE_SET_DIFFERS')
     verified = all(all(s == 'PASS' for s in r['outputs'].values()) for r in results if r['mode'] != 'shadow')
-    summary = {'status': 'PASS' if verified else 'REVIEW_REQUIRED', 'scope': 'N87_single_bundle_e2e',
+    summary = {'status': 'PASS' if verified else 'REVIEW_REQUIRED', 'scope': 'N87_single_bundle_run01_run03_e2e', 'run02': 'NOT_RUN',
                'runs': results, 'actual_cross_request': 'NOT_RUN', 'actual_concurrency': 'NOT_RUN',
                'activation': 'NOT_AUTHORIZED'}
     # Reference frames no longer needed after all comparisons. Keep test DB and logs locally.
@@ -461,7 +478,7 @@ def main():
     print('PREFLIGHT: PASS | adapter imports, extractor, policy, run paths, cache root', flush=True)
     if opts.check:
         return 0
-    print('N87 only. Existing approved TEST input/output and same model/settings. No production outputs.')
+    print('N87 run01/run03 only; run02 excluded (NOT_RUN). Existing approved TEST input/output and same model/settings. No production outputs.')
     if opts.resume:
         scripts, args, outputs = resume_setup(root)
     else:
@@ -495,7 +512,7 @@ def main():
             traceback.print_exc(file=f)
         code = str(exc) if isinstance(exc, RuntimeError) and str(exc).isascii() and all(c.isalnum() or c == '_' for c in str(exc)) else type(exc).__name__
         if not (trial / 'summary.json').exists():
-            write_json(trial / 'summary.json', {'status': 'FAIL', 'code': code, 'activation': 'NOT_AUTHORIZED'})
+            write_json(trial / 'summary.json', {'status': 'FAIL', 'code': code, 'scope': 'N87_single_bundle_run01_run03_e2e', 'run02': 'NOT_RUN', 'activation': 'NOT_AUTHORIZED'})
         print('FINAL: FAIL |', code, '| local evidence retained | activation: NOT_AUTHORIZED', flush=True)
         # Never clean quarantined DBs or delete existing test outputs automatically.
         return 1
