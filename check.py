@@ -1,7 +1,8 @@
-"""Local-only N87 STEP14 E2E trial. Run from project root; no business-code edits."""
 from __future__ import annotations
 
+import argparse
 import hashlib
+import re
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,8 @@ from time import perf_counter
 from unittest.mock import patch
 import zipfile
 
-PROJECT = Path(__file__).resolve().parents[2]
+PROJECT = None
+VERSION = "0.2"
 RUNS = ('run03', 'run01', 'run02')
 
 
@@ -43,6 +45,75 @@ def safe_path(path):
     p = Path(os.path.abspath(path))
     require(not any(x.is_symlink() for x in (p, *p.parents)), 'SYMLINK_PATH')
     return p
+
+
+def find_project():
+    for root in (*Path(__file__).absolute().parents, Path.cwd()):
+        if all((root / "source/module" / f).is_file() for f in
+               ("merge_adapter.py", "merge_adapter_v3.py", "active_cache.py", "merge_manager.py")):
+            return safe_path(root)
+    raise RuntimeError("PROJECT_ROOT_NOT_FOUND")
+
+
+def checked_script(project, raw):
+    p = safe_path(project / raw)
+    require(p.is_relative_to(project), "RUN_OUTSIDE_PROJECT")
+    require(p.suffix.lower() == ".py" and p.is_file(), "RUN_FILE_MISSING")
+    compile(p.read_bytes(), str(p), "exec")
+    return p
+
+
+def discover_scripts(project):
+    # Bounded search; skip data, caches, models, virtual environments and tests.
+    blocked = {"source", "tools", "test", "tests", "db_local", "models", "data",
+               "in", "out", "node_modules", "venv", "env", "__pycache__", "build", "dist"}
+    candidates = {name: [] for name in RUNS}
+    for directory, dirs, files in os.walk(project, followlinks=False):
+        d = Path(directory)
+        depth = len(d.relative_to(project).parts)
+        dirs[:] = sorted(x for x in dirs if depth < 3 and not x.startswith(".")
+                         and x.lower() not in blocked and not (d / x).is_symlink())
+        for filename in sorted(files):
+            m = re.fullmatch(r"run[_-]?0?([123])\.py", filename, re.IGNORECASE)
+            if m and not (d / filename).is_symlink():
+                candidates["run0" + m[1]].append(d / filename)
+    return candidates
+
+
+def select_scripts(project, overrides=None, interactive=True):
+    overrides = overrides or {}
+    candidates = discover_scripts(project)
+    scripts = {}
+    for name in RUNS:
+        choices = candidates[name]
+        if name in overrides:
+            path = overrides[name]
+        elif len(choices) == 1:
+            path = choices[0]
+        else:
+            print(f"{name}: {'MISSING' if not choices else 'AMBIGUOUS'}", flush=True)
+            for p in choices:
+                print(f"  {p.relative_to(project)}", flush=True)
+            if not interactive:
+                continue
+            path = input(f"{name} exact Python path (relative to project or absolute): ").strip()
+            require(bool(path), f"RUN_FILE_MISSING_{name.upper()}")
+        scripts[name] = checked_script(project, path)
+        print(f"{name}: {scripts[name].relative_to(project)}", flush=True)
+    require(len(scripts) == len(RUNS), "RUN_PATHS_UNRESOLVED")
+    require(len(set(scripts.values())) == len(RUNS), "DUPLICATE_RUN_PATH")
+    return scripts
+
+
+def output_snapshots(outputs):
+    records = {k: snapshot(p) for k, p in outputs.items()}
+    # NOTICE may live inside OUT; compare it independently, not twice.
+    out, notice = map(Path, (outputs["OUT"], outputs["NOTICE"]))
+    if notice.is_relative_to(out):
+        rel = notice.relative_to(out).as_posix()
+        records["OUT"] = {k: v for k, v in records["OUT"].items()
+                          if k != rel and not k.startswith(rel + "/")}
+    return records
 
 
 def file_record(p):
@@ -189,10 +260,12 @@ def child(trial, name, mode):
                   'rows': len(result.frame), 'columns': result.frame.shape[1], 'frame': 'PASS'}
         return result
 
-    script = PROJECT / (name + '.py')
+    script = checked_script(PROJECT, cfg['scripts'][name])
     previous_argv = sys.argv[:]
+    previous_path = sys.path[:]
     try:
         with patch.object(legacy, 'CACHE_ROOT', trial), patch.object(v3, 'load_merged_data', wrapped):
+            sys.path.insert(0, str(script.parent))
             sys.argv = [str(script), *cfg['args'][name]]
             try:
                 runpy.run_path(str(script), run_name='__main__')
@@ -208,6 +281,7 @@ def child(trial, name, mode):
         raise
     finally:
         sys.argv = previous_argv
+        sys.path[:] = previous_path
 
 
 def execute(trial, outputs):
@@ -217,13 +291,13 @@ def execute(trial, outputs):
                 ('run01','shadow'),('run01','hit'),('run02','shadow'),('run02','hit')]
     for name, mode in sequence:
         print(f'{name} {mode}: running', flush=True)
-        before = {k: snapshot(p) for k,p in outputs.items()}
+        before = output_snapshots(outputs)
         with (trial / f'{name}.{mode}.log').open('xb') as log:
             completed = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--child', str(trial), name, mode],
                                        cwd=PROJECT, stdout=log, stderr=subprocess.STDOUT, check=False)
         report_path = trial / f'{name}.{mode}.json'
         require(completed.returncode == 0 and report_path.is_file(), f'{name}_{mode}_CHILD_FAILED')
-        after = {k: snapshot(p) for k,p in outputs.items()}
+        after = output_snapshots(outputs)
         changes = {k: delta(before[k], after[k]) for k in outputs}
         write_json(trial / f'{name}.{mode}.outputs.json', changes)
         if mode == 'shadow':
@@ -241,16 +315,18 @@ def execute(trial, outputs):
     summary = {'status': 'PASS' if verified else 'REVIEW_REQUIRED', 'scope': 'N87_single_bundle_e2e',
                'runs': results, 'actual_cross_request': 'NOT_RUN', 'actual_concurrency': 'NOT_RUN',
                'activation': 'NOT_AUTHORIZED'}
-    write_json(trial / 'summary.json', summary)
     # Reference frames no longer needed after all comparisons. Keep test DB and logs locally.
     for name in RUNS:
         (trial / (name + '.frame.pkl')).unlink()
+    write_json(trial / 'summary.json', summary)
     print('FINAL:', summary['status'], '| activation: NOT_AUTHORIZED', flush=True)
     return 0 if verified else 2
 
 
 def main():
+    global PROJECT
     os.umask(0o077)
+    PROJECT = find_project()
     if len(sys.argv) == 5 and sys.argv[1] == '--child':
         trial = safe_path(sys.argv[2])
         name, mode = sys.argv[3:]
@@ -259,16 +335,24 @@ def main():
                 and trial.stat().st_mode & 0o077 == 0, 'UNSAFE_TRIAL')
         child(trial, name, mode)
         return 0
-    require(len(sys.argv) == 1, 'UNEXPECTED_ARGUMENTS')
-    require(Path.cwd().resolve() == PROJECT, 'RUN_FROM_PROJECT_ROOT')
+    parser = argparse.ArgumentParser(description="STEP14 E2E v" + VERSION)
+    parser.add_argument("--check", action="store_true", help="Preflight only; no business execution or DB writes")
+    for name in RUNS:
+        parser.add_argument("--" + name, help="Exact entrypoint path relative to project or absolute")
+    opts = parser.parse_args()
+    print(f"STEP14 E2E v{VERSION} | project: {PROJECT}", flush=True)
+    scripts = select_scripts(PROJECT, {n: getattr(opts, n) for n in RUNS if getattr(opts, n)},
+                             interactive=not opts.check)
+    os.chdir(PROJECT)
     sys.path.insert(0, str(PROJECT))
     from source.module import merge_adapter as legacy, merge_adapter_v3 as v3
     require(not v3.ACTIVE_POLICIES, 'PRODUCTION_POLICY_NOT_EMPTY')
     require(callable(getattr(v3, 'ordered_lots_n87', None)), 'EXTRACTOR_MISSING')
-    for name in RUNS:
-        require((PROJECT / (name + '.py')).is_file(), 'RUN_FILE_MISSING')
     root = safe_path(legacy.CACHE_ROOT)
     require(root.is_dir(), 'CACHE_ROOT_MISSING')
+    print('PREFLIGHT: PASS | adapter imports, extractor, policy, run paths, cache root', flush=True)
+    if opts.check:
+        return 0
     print('N87 only. Existing approved TEST input/output and same model/settings. No production outputs.')
     common = shlex.split(input('Common run arguments (blank if none; exclude python/script): '))
     args = dict.fromkeys(RUNS, common)
@@ -290,7 +374,7 @@ def main():
     require(input('Confirm authorized isolated test paths, normal launch environment, and sequential use [YES]: ') == 'YES', 'NOT_AUTHORIZED')
     trial = Path(tempfile.mkdtemp(prefix='step14-e2e-', dir=root))
     print('Local evidence:', trial, flush=True)
-    write_json(trial / 'setup.json', {'args': args, 'outputs': outputs})
+    write_json(trial / 'setup.json', {'args': args, 'outputs': outputs, 'scripts': {n: str(p.relative_to(PROJECT)) for n, p in scripts.items()}})
     try:
         return execute(trial, outputs)
     except BaseException as exc:
@@ -298,9 +382,15 @@ def main():
         with (trial / 'failure.log').open('x', encoding='utf-8') as f:
             traceback.print_exc(file=f)
         code = str(exc) if isinstance(exc, RuntimeError) and str(exc).isascii() and all(c.isalnum() or c == '_' for c in str(exc)) else type(exc).__name__
+        if not (trial / 'summary.json').exists():
+            write_json(trial / 'summary.json', {'status': 'FAIL', 'code': code, 'activation': 'NOT_AUTHORIZED'})
         print('FINAL: FAIL |', code, '| local evidence retained | activation: NOT_AUTHORIZED', flush=True)
         # Never clean quarantined DBs or delete existing test outputs automatically.
         return 1
 
 
 if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (RuntimeError, OSError, SyntaxError, ImportError, EOFError, ValueError) as exc:
+        print(f'PREFLIGHT/CHILD FAIL: {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
