@@ -170,3 +170,76 @@ pprint({
 }, sort_dicts=False)
 
 """, {**globals(), **locals()})
+
+
+exec("""
+from pprint import pprint
+from time import perf_counter
+
+from source.module.merge_adapter import build_shadow_request
+from source.module.merge_adapter_v3 import (
+    ordered_lots_n87,
+    ACTIVE_POLICIES
+)
+from source.module.merge_manager import resolve_product
+from source.module.active_cache import (
+    ReturnContract,
+    ActivePolicy,
+    approval_identity,
+    prepare_active
+)
+
+manager, ctx = build_shadow_request(
+    folder_dict,
+    semi_prod_code,
+    version,
+    is_anhydrous
+)
+
+route = resolve_product(
+    ctx.product_code,
+    ctx.variant,
+    manager.rules,
+    allow_family=False
+)
+
+reference = merge_result.frame
+
+start = perf_counter()
+lots = ordered_lots_n87(ctx)
+elapsed = perf_counter() - start
+
+contract = ReturnContract.from_frame(
+    reference,
+    lot_column=manager.lot_column,
+    lot_index=manager.lot_index
+)
+
+policy = ActivePolicy(
+    identity=approval_identity(ctx, route.product),
+    contract=contract,
+    ordered_lots=ordered_lots_n87
+)
+
+prepared = prepare_active(
+    manager,
+    lambda: ctx,
+    "lot",
+    policy
+)
+
+pprint({
+    "status": merge_result.status,
+    "reason": merge_result.reason,
+    "exact_mapping": route.exact,
+    "lot_count": len(lots),
+    "same_order": lots == tuple(
+        reference[manager.lot_column]
+    ),
+    "return_contract": contract.accepts(reference, lots),
+    "prepared_lots_match": prepared.lots == lots,
+    "active_policies_empty": not bool(ACTIVE_POLICIES),
+    "extract_seconds": round(elapsed, 6)
+}, sort_dicts=False)
+
+""", {**globals(), **locals()})
